@@ -38,8 +38,10 @@ is solved by the cheapest exact method that applies:
   cover: isolated vertices are dropped, a leaf forces its neighbour into
   the cover, a greedy maximal matching gives a lower bound, a greedy
   max-degree cover gives the initial upper bound, and branching picks a
-  maximum-degree vertex (take it, or take all of its neighbours), with
-  memoisation on the remaining vertex mask.
+  maximum-degree vertex (take it, or take all of its neighbours). When
+  branching fragments the remaining graph, the pieces are solved
+  independently and added, and proven-exact subproblem results are cached
+  by remaining vertex mask for reuse.
 
 Every path is exact; the choice between them is purely a speed heuristic
 based on component density.

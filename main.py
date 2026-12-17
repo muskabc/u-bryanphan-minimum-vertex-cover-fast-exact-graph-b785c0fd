@@ -8,7 +8,9 @@ import os
 #                         colour-bounded branch and bound on bitmasks);
 #                         cover = n - alpha
 #   * sparser graphs   -> branch and bound on the cover itself with
-#                         leaf reductions and a maximal-matching bound
+#                         leaf reductions, a maximal-matching bound,
+#                         splitting of fragmented remainders into
+#                         independent pieces, and an exact-result cache
 
 
 def _matching_cover(adj, verts):
@@ -88,80 +90,111 @@ def _greedy_cover(adj, mask):
 
 def _cover_branch(adj, mask):
     # Exact cover size of the subgraph induced by mask (sparse case).
-    best = [_greedy_cover(adj, mask)]
-    seen = {}
+    # search(remaining, cap) returns the exact optimum when it is below
+    # cap, and otherwise some value at least cap -- all a pruning caller
+    # needs. Only proven-exact results enter the cache, so a pruned probe
+    # can never poison a later lookup. When branching fragments the
+    # remaining graph, the pieces are solved independently and added:
+    # independent subproblems should cost a sum, not a product.
+    exact_cache = {}
 
-    def dfs(m, taken):
-        # Reductions: drop isolated vertices; a leaf forces its neighbour.
+    def reachable_from(seed_bit, allowed):
+        region = seed_bit
+        wave = seed_bit
+        while wave:
+            spread = 0
+            scan = wave
+            while scan:
+                bit = scan & -scan
+                scan ^= bit
+                spread |= adj[bit.bit_length() - 1]
+            wave = spread & allowed & ~region
+            region |= wave
+        return region
+
+    def search(remaining, cap):
+        if cap <= 0:
+            return 0
+        paid = 0
+        # Reductions: drop isolated vertices; a leaf forces its neighbour
+        # (a lone edge forces just one of its two ends).
         while True:
-            if not m:
-                if taken < best[0]:
-                    best[0] = taken
-                return
+            if not remaining:
+                return paid
             forced = 0
-            mm = m
-            changed = False
-            while mm:
-                b = mm & -mm
-                v = b.bit_length() - 1
-                mm ^= b
-                nb = adj[v] & m
-                if not nb:
-                    m &= ~b
-                    changed = True
-                elif nb & (nb - 1) == 0:
-                    u = nb.bit_length() - 1
-                    if (adj[u] & m) & ((adj[u] & m) - 1):
-                        forced |= nb
+            scan = remaining
+            shrank = False
+            while scan:
+                bit = scan & -scan
+                scan ^= bit
+                nbrs = adj[bit.bit_length() - 1] & remaining
+                if not nbrs:
+                    remaining &= ~bit
+                    shrank = True
+                elif nbrs & (nbrs - 1) == 0:
+                    if adj[nbrs.bit_length() - 1] & remaining == bit:
+                        forced |= bit if bit < nbrs else nbrs
                     else:
-                        # Disjoint single edge: take one end only.
-                        forced |= b if v < u else nb
+                        forced |= nbrs
             if forced:
-                taken += forced.bit_count()
-                if taken >= best[0]:
-                    return
-                m &= ~forced
-                changed = True
-            if not changed:
+                paid += forced.bit_count()
+                remaining &= ~forced
+                shrank = True
+                if paid >= cap:
+                    return paid
+            if not shrank:
                 break
-        if taken >= best[0]:
-            return
-        prev = seen.get(m)
-        if prev is not None and prev <= taken:
-            return
-        seen[m] = taken
-        # Lower bound: greedy maximal matching; also find branch vertex.
-        lb = 0
-        used = 0
-        branch_v = -1
-        branch_d = -1
-        mm = m
-        while mm:
-            b = mm & -mm
-            v = b.bit_length() - 1
-            mm ^= b
-            nb = adj[v] & m
-            d = nb.bit_count()
-            if d > branch_d:
-                branch_d = d
-                branch_v = v
-            if not (used & b):
-                rest = nb & ~used
-                if rest:
-                    lb += 1
-                    used |= b | (rest & -rest)
-        if taken + lb >= best[0]:
-            return
-        v = branch_v
-        bit = 1 << v
-        # Include v, then exclude v (which forces all its neighbours in).
-        dfs(m & ~bit, taken + 1)
-        nb = adj[v] & m
-        if taken + branch_d < best[0]:
-            dfs(m & ~bit & ~nb, taken + branch_d)
+        if not remaining:
+            return paid
+        room = cap - paid
+        cached = exact_cache.get(remaining)
+        if cached is not None:
+            return paid + cached
+        piece = reachable_from(remaining & -remaining, remaining)
+        if piece != remaining:
+            first = search(piece, room)
+            if first >= room:
+                return paid + first
+            joined = first + search(remaining & ~piece, room - first)
+            if joined < room:
+                exact_cache[remaining] = joined
+            return paid + joined
+        # One scan: greedy maximal matching (lower bound) + pivot choice.
+        matched = 0
+        claimed = 0
+        pivot_bit = 0
+        pivot_nbrs = 0
+        pivot_deg = -1
+        scan = remaining
+        while scan:
+            bit = scan & -scan
+            scan ^= bit
+            nbrs = adj[bit.bit_length() - 1] & remaining
+            deg = nbrs.bit_count()
+            if deg > pivot_deg:
+                pivot_deg = deg
+                pivot_bit = bit
+                pivot_nbrs = nbrs
+            if not claimed & bit:
+                free_nbrs = nbrs & ~claimed
+                if free_nbrs:
+                    matched += 1
+                    claimed |= bit | (free_nbrs & -free_nbrs)
+        if matched >= room:
+            return paid + matched
+        # Branch: pivot in, or pivot out with every neighbour in. The
+        # second branch only has to beat whatever the first one found.
+        best = 1 + search(remaining & ~pivot_bit, room - 1)
+        if pivot_deg < best and pivot_deg < room:
+            alt_cap = (best if best < room else room) - pivot_deg
+            alt = pivot_deg + search(remaining & ~pivot_bit & ~pivot_nbrs, alt_cap)
+            if alt < best:
+                best = alt
+        if best < room:
+            exact_cache[remaining] = best
+        return paid + best
 
-    dfs(mask, 0)
-    return best[0]
+    return search(mask, _greedy_cover(adj, mask) + 1)
 
 
 def _clique_complement(adj, verts):
